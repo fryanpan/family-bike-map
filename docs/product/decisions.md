@@ -850,3 +850,51 @@ produced exactly the parallel-classifier drift the project forbids: the overlay
 would show Folsom as a quiet street while the router still costed it as an
 arterial. If 40 proves wrong for a specific city, the fix is to thread a region
 into `classifyEdge` itself so display and routing keep sharing one answer.
+
+## 2026-11-30: Recovering a lazy chunk that failed to download — retry first, reload once
+
+**Context.** Sentry BIKE-MAP-1Z (2026-10-19): the deck.gl chunk failed to
+download, so the map loaded with no overlay and nothing on screen said why. PR
+#259 stopped the rejection from going unhandled and started reporting it. That
+fixed the silence, not the blank overlay — the rider still has no map.
+
+**Two causes produce the same error and need different fixes.** A transient
+network failure means the file is fine and the request was not: asking again
+fixes it. A rider on a shell from an earlier deploy is asking for a file that
+deploy's successor deleted: only a page reload fixes it. The code cannot tell
+these apart, because `wrangler.toml` serves a missing asset as **200 HTML**, so
+the import fails on a parse rather than a 404.
+
+**Decision — try both, cheapest first.** `importChunkWithRetry` re-requests the
+chunk once; if that also fails, `addPathLayer` reports the failure, flushes the
+report, and reloads the page at most once per tab. The retry is invisible to the
+rider, so it goes first. The reload is not, so it goes last and is capped.
+
+**The retry re-requests a DIFFERENT url, and that is load-bearing.** A plain
+re-`import()` of the same specifier never reaches the network — the module map
+caches the rejection. Measured 2026-11-14 in Playwright's bundled Chromium
+against a module served to fail once then succeed: three attempts produced two
+requests, and the one that never left the browser was the repeat of the failed
+specifier. Appending `?chunk-retry=1` makes it a new url and that request does
+go out. Vite's build docs describe the same behaviour and recommend reloading,
+which is the arm below it.
+
+**The reload is guarded by `sessionStorage`, not `localStorage`.** A rider who
+hits this today should still get the reload next week; they must never get a
+reload loop inside one session. With no storage to guard with (private mode, a
+blocked iframe) it does **not** reload and reports `unavailable` instead:
+declining leaves a blank overlay, while looping makes the app unusable.
+
+**The report is flushed before the reload.** A reload tears down anything still
+in Sentry's transport queue, so reloading first would have cost us the only
+signal we have for this bug class.
+
+**Rejected — reload on the first failure.** Simpler, and it fixes the stale-shell
+case one step sooner, but it makes every transient blip a visible page reload
+mid-ride. Also rejected: repeating the same specifier as the retry, which costs a
+round trip of nothing (see above).
+
+This decision was taken without Bryan's answer, and the review item asking him
+(r-fynKWxXPceWt) was withdrawn with that recorded. Justification: it rests on one
+Sentry event, either arm is a few lines to reverse, and the queue should carry
+what actually needs him.
