@@ -16,6 +16,8 @@
 //     standard `icon` field.
 //   - Popups → InfoWindow.
 
+import * as Sentry from '@sentry/react'
+import { ChunkLoadError, importChunkWithRetry, reloadOnceForChunkFailure } from '../chunkRetry'
 import type {
   MapEngine, MapInitOptions, MapEventName, MapEvent,
   LatLng, LatLngBounds, FitBoundsOptions,
@@ -423,19 +425,59 @@ export class GoogleMapsEngine implements MapEngine {
   addPathLayer(features: PathLayerFeature[], handlers?: PathLayerHandlers): PathLayerHandle {
     const map = this.requireMap()
     const layerId = makeId()
-    void this.ensureDeckOverlay(map).then(({ GoogleMapsOverlay, PathLayer }) => {
-      if (!this.map) return // unmounted while loading
-      if (this.removedPathLayerIds.delete(layerId)) return // removed before the add landed
-      if (!this.deckOverlay) {
-        this.deckOverlay = new GoogleMapsOverlay({ layers: [] })
-        this.deckOverlay.setMap(this.map)
-      }
-      this.pathLayerFeatures.set(layerId, features)
-      if (handlers) this.pathLayerHandlers.set(layerId, handlers)
-      const layer = this.buildDeckPathLayer(PathLayer, layerId, features, handlers)
-      this.deckLayers.set(layerId, layer)
-      this.deckOverlay.setProps({ layers: Array.from(this.deckLayers.values()) })
-    })
+    void this.ensureDeckOverlay(map)
+      .then(({ GoogleMapsOverlay, PathLayer }) => {
+        if (!this.map) return // unmounted while loading
+        if (this.removedPathLayerIds.delete(layerId)) return // removed before the add landed
+        if (!this.deckOverlay) {
+          this.deckOverlay = new GoogleMapsOverlay({ layers: [] })
+          this.deckOverlay.setMap(this.map)
+        }
+        this.pathLayerFeatures.set(layerId, features)
+        if (handlers) this.pathLayerHandlers.set(layerId, handlers)
+        const layer = this.buildDeckPathLayer(PathLayer, layerId, features, handlers)
+        this.deckLayers.set(layerId, layer)
+        this.deckOverlay.setProps({ layers: Array.from(this.deckLayers.values()) })
+      })
+      .catch(async (err: unknown) => {
+        // Without this catch the rejection was an UNHANDLED one (Sentry
+        // BIKE-MAP-1Z, 2026-10-19): the overlay painted nothing, no report
+        // carried the layer it belonged to, and the rider saw an empty map
+        // with no explanation.
+        //
+        // By the time we get here `ensureDeckOverlay` has already re-requested
+        // the chunk under a changed url and that failed too — see
+        // `importChunkWithRetry` for why the retry has to change the url.
+        // What is left is the stale-shell case, which only a reload fixes.
+        //
+        // Clean the tombstone first: if a removePathLayer raced in it recorded
+        // this id expecting the pending add to consume it, and the add is now
+        // never going to.
+        this.removedPathLayerIds.delete(layerId)
+
+        const chunkFailure = err instanceof ChunkLoadError ? err : null
+        Sentry.captureException(err, {
+          extra: {
+            stage: 'deck-overlay-load',
+            layerId,
+            featureCount: features.length,
+            chunkUrl: chunkFailure?.chunkUrl ?? null,
+            retriedChunkUrl: chunkFailure?.retried ?? false,
+          },
+        })
+
+        if (chunkFailure == null) return
+
+        // Flush before reloading, or the report we just queued dies with the
+        // page. Bounded so a dead transport cannot hold the reload hostage.
+        await Sentry.flush(1000).catch(() => {})
+        const outcome = reloadOnceForChunkFailure()
+        if (outcome !== 'reloaded') {
+          // The rider keeps a blank overlay, and this is the only trace of
+          // why we did not reload under them.
+          Sentry.captureMessage('deck chunk reload skipped: ' + outcome, 'warning')
+        }
+      })
     return { __brand: 'pathLayer', id: layerId }
   }
 
@@ -456,13 +498,20 @@ export class GoogleMapsEngine implements MapEngine {
   // Lazy-load deck.gl modules. Both packages are dynamically imported on
   // first use so the deck.gl bundle (~150 KB gzip) doesn't ship with the
   // initial app shell. Cached by the import system after the first call.
-  private async ensureDeckOverlay(_map: google.maps.Map): Promise<{
+  // `protected`, not `private`, so a test can substitute a rejecting import
+  // without a second code path through the real one.
+  //
+  // Each import is wrapped separately rather than the pair as a whole: the
+  // retry works by re-requesting the url the failure named, and a failure of
+  // one package names only its own chunk. Wrapping the `Promise.all` would
+  // retry one url and leave the other unattempted.
+  protected async ensureDeckOverlay(_map: google.maps.Map): Promise<{
     GoogleMapsOverlay: typeof import('@deck.gl/google-maps').GoogleMapsOverlay
     PathLayer: typeof import('@deck.gl/layers').PathLayer
   }> {
     const [{ GoogleMapsOverlay }, { PathLayer }] = await Promise.all([
-      import('@deck.gl/google-maps'),
-      import('@deck.gl/layers'),
+      importChunkWithRetry(() => import('@deck.gl/google-maps')),
+      importChunkWithRetry(() => import('@deck.gl/layers')),
     ])
     return { GoogleMapsOverlay, PathLayer }
   }
