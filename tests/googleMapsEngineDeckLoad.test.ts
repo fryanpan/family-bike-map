@@ -1,6 +1,7 @@
-import { describe, it, expect, afterEach, spyOn } from 'bun:test'
+import { describe, it, expect, afterEach, beforeEach, spyOn } from 'bun:test'
 import * as Sentry from '@sentry/react'
 import { GoogleMapsEngine } from '../src/services/mapEngine/GoogleMapsEngine'
+import { ChunkLoadError } from '../src/services/chunkRetry'
 import type { PathLayerFeature } from '../src/services/mapEngine/types'
 
 // Sentry BIKE-MAP-1Z (2026-10-19): the deck.gl chunk failed to download and
@@ -73,6 +74,10 @@ describe('GoogleMapsEngine.addPathLayer when the deck.gl import rejects', () => 
       stage: 'deck-overlay-load',
       layerId: handle.id,
       featureCount: FEATURES.length,
+      // A plain import failure from outside importChunkWithRetry: nothing
+      // retried it, so the report says so rather than leaving it ambiguous.
+      chunkUrl: null,
+      retriedChunkUrl: false,
     })
     spy.mockRestore()
   })
@@ -106,5 +111,119 @@ describe('GoogleMapsEngine.addPathLayer when the deck.gl import rejects', () => 
 
     expect(tombstones.has(handle.id)).toBe(false)
     spy.mockRestore()
+  })
+})
+
+/** A failure that already went through `importChunkWithRetry` and lost. This is
+ *  the only shape that earns a reload. */
+class ChunkFailingEngine extends GoogleMapsEngine {
+  public rejectWith = new ChunkLoadError(
+    new TypeError(
+      'Failed to fetch dynamically imported module: https://bike-map.fryanpan.com/assets/dist-dQKir3ii.js',
+    ),
+    { retried: true, chunkUrl: 'https://bike-map.fryanpan.com/assets/dist-dQKir3ii.js' },
+  )
+  protected override async ensureDeckOverlay(): Promise<never> {
+    throw this.rejectWith
+  }
+}
+
+describe('GoogleMapsEngine.addPathLayer when both chunk attempts failed', () => {
+  let savedWindow: unknown
+  let reloads: number
+
+  function installWindow(storage?: Storage | null) {
+    reloads = 0
+    const map = new Map<string, string>()
+    const store =
+      storage === null
+        ? undefined
+        : (storage ??
+          ({
+            getItem: (k: string) => map.get(k) ?? null,
+            setItem: (k: string, v: string) => void map.set(k, v),
+            removeItem: (k: string) => void map.delete(k),
+          } as unknown as Storage))
+    ;(globalThis as { window?: unknown }).window = {
+      location: { reload: () => void (reloads += 1) },
+      sessionStorage: store,
+    }
+  }
+
+  beforeEach(() => {
+    savedWindow = (globalThis as { window?: unknown }).window
+  })
+
+  afterEach(() => {
+    ;(globalThis as { window?: unknown }).window = savedWindow
+  })
+
+  function mount(): ChunkFailingEngine {
+    const e = new ChunkFailingEngine()
+    ;(e as unknown as { map: unknown }).map = {}
+    return e
+  }
+
+  it('names the chunk and says a retry was already spent', async () => {
+    installWindow()
+    const capture = spyOn(Sentry, 'captureException').mockImplementation(() => '')
+    const flushSpy = spyOn(Sentry, 'flush').mockImplementation(() => Promise.resolve(true))
+
+    const engine = mount()
+    const handle = engine.addPathLayer(FEATURES)
+    await flush()
+
+    const [, ctx] = capture.mock.calls[0] as [unknown, { extra: Record<string, unknown> }]
+    expect(ctx.extra).toEqual({
+      stage: 'deck-overlay-load',
+      layerId: handle.id,
+      featureCount: FEATURES.length,
+      chunkUrl: 'https://bike-map.fryanpan.com/assets/dist-dQKir3ii.js',
+      retriedChunkUrl: true,
+    })
+    capture.mockRestore()
+    flushSpy.mockRestore()
+  })
+
+  it('flushes the report BEFORE reloading, or the reload discards it', async () => {
+    installWindow()
+    const order: string[] = []
+    const capture = spyOn(Sentry, 'captureException').mockImplementation(() => {
+      order.push('capture')
+      return ''
+    })
+    const flushSpy = spyOn(Sentry, 'flush').mockImplementation(() => {
+      order.push('flush')
+      return Promise.resolve(true)
+    })
+
+    const engine = mount()
+    engine.addPathLayer(FEATURES)
+    await flush()
+
+    expect(order).toEqual(['capture', 'flush'])
+    expect(reloads).toBe(1)
+    capture.mockRestore()
+    flushSpy.mockRestore()
+  })
+
+  it('records why it did not reload instead of silently skipping', async () => {
+    installWindow(null) // no sessionStorage: no guard, so no reload
+    const capture = spyOn(Sentry, 'captureException').mockImplementation(() => '')
+    const message = spyOn(Sentry, 'captureMessage').mockImplementation(() => '')
+    const flushSpy = spyOn(Sentry, 'flush').mockImplementation(() => Promise.resolve(true))
+
+    const engine = mount()
+    engine.addPathLayer(FEATURES)
+    await flush()
+
+    expect(reloads).toBe(0)
+    expect(message).toHaveBeenCalledWith(
+      'deck chunk reload skipped: unavailable',
+      'warning',
+    )
+    capture.mockRestore()
+    message.mockRestore()
+    flushSpy.mockRestore()
   })
 })
